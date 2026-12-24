@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "KoboDownloadPlan.h"
+
 namespace {
 
 constexpr char CATALOG_MAGIC[4] = {'K', 'B', 'K', '1'};
@@ -66,6 +68,21 @@ bool shelfContains(const char* shelf, const char* name) {
     cursor = end + 2;
   }
   return false;
+}
+
+void appendShelfName(KoboBookRecord& record, const char* shelfName) {
+  const size_t used = strlen(record.shelf);
+  const size_t nameLen = strlen(shelfName);
+  if (used > 0) {
+    if (used + 2 + nameLen >= sizeof(record.shelf)) return;
+    memcpy(record.shelf + used, ", ", 2);
+    memcpy(record.shelf + used + 2, shelfName, nameLen);
+    record.shelf[used + 2 + nameLen] = '\0';
+  } else {
+    const size_t n = nameLen < sizeof(record.shelf) - 1 ? nameLen : sizeof(record.shelf) - 1;
+    memcpy(record.shelf, shelfName, n);
+    record.shelf[n] = '\0';
+  }
 }
 
 }  // namespace
@@ -132,36 +149,21 @@ bool KoboCatalog::open() {
         catalogFile.fileSize() > HEADER_SIZE
             ? static_cast<uint32_t>((catalogFile.fileSize() - HEADER_SIZE) / sizeof(KoboBookRecord))
             : 0;
-    uint32_t count = catalogHeader.count < available ? catalogHeader.count : available;
-    // Records are append-only and fixed-size, so any complete trailing rows are
-    // real even when the header count is stale (a failed header write).
-    // Recover them instead of showing an empty shelf; stop at the first row
-    // whose content id is not intact, which is a partial write.
-    if (count < available) {
-      uint32_t recovered = count;
-      for (uint32_t i = count; i < available && recovered < UINT16_MAX; i++) {
-        KoboBookRecord record;
-        if (!readRecordAt(HEADER_SIZE + i * sizeof(KoboBookRecord), record) || !validContentId(record.contentId)) {
-          break;
-        }
-        recovered = i + 1;
-        // A stale count on a large file can turn this into thousands of SD
-        // reads; let the idle task run so the watchdog is not starved.
-        if ((i & 63) == 63) vTaskDelay(1);
-      }
-      if (recovered != count) {
-        LOG_DBG("KOBO", "Recovered %u catalog rows after header count %u", static_cast<unsigned>(recovered),
-                static_cast<unsigned>(count));
-        count = recovered;
-      }
-    }
-    catalogCount = static_cast<uint16_t>(count);
+    // The persisted header count is authoritative: trailing rows beyond it are
+    // uncommitted (for example a failed append whose rollback truncate failed)
+    // and must stay invisible after reopening. Only clamp down when the file
+    // is shorter than the header claims.
+    const uint32_t count = catalogHeader.count < available ? catalogHeader.count : available;
+    catalogCount = clampCatalogCount(count);
     resetDetected = false;
     if (catalogCount != catalogHeader.count) {
-      catalogHeader.count = catalogCount;
-      catalogFile.seek(0);
-      catalogFile.write(&catalogHeader, sizeof(catalogHeader));
-      catalogFile.flush();
+      if (!writeCatalogHeader() || !catalogFile.sync()) {
+        LOG_ERR("KOBO", "Cannot sync rewritten catalog header");
+        catalogFile.close();
+        mapFile.close();
+        catalogCount = 0;
+        return false;
+      }
     }
   }
 
@@ -402,6 +404,27 @@ bool KoboCatalog::findByContentId(const char* contentId, KoboBookRecord& out, ui
   return true;
 }
 
+bool KoboCatalog::appendRecordLocked(const KoboBookRecord& record) {
+  const uint16_t previousCount = catalogCount;
+  const uint32_t offset = HEADER_SIZE + static_cast<uint32_t>(previousCount) * sizeof(KoboBookRecord);
+  if (!writeRecordAt(offset, record)) return false;
+  catalogCount++;
+  if (!writeCatalogHeader()) {
+    // The row is not authoritative until its header count is durable. Keep the
+    // in-memory catalog at the old count and remove the uncommitted tail.
+    catalogCount = previousCount;
+    if (!catalogFile.truncate(HEADER_SIZE + static_cast<uint32_t>(previousCount) * sizeof(KoboBookRecord))) {
+      mapValid = false;
+    }
+    return false;
+  }
+  if (!insertMapEntry(record.contentId, offset)) {
+    if (!mapLinear) LOG_ERR("KOBO", "Map insert failed; lookups will scan");
+    mapValid = false;
+  }
+  return true;
+}
+
 bool KoboCatalog::upsert(const KoboBookRecord& record) {
   std::lock_guard<std::mutex> lock(mutex);
   if (!open_ || !validContentId(record.contentId) || catalogCount == UINT16_MAX) return false;
@@ -410,47 +433,43 @@ bool KoboCatalog::upsert(const KoboBookRecord& record) {
   if (findMap(record.contentId, index, offset)) {
     return writeRecordAt(offset, record);
   }
-  offset = HEADER_SIZE + static_cast<uint32_t>(catalogCount) * sizeof(KoboBookRecord);
-  if (!writeRecordAt(offset, record)) return false;
-  catalogCount++;
-  if (!writeCatalogHeader()) return false;
-  if (!insertMapEntry(record.contentId, offset)) {
-    if (!mapLinear) LOG_ERR("KOBO", "Map insert failed; lookups will scan");
-    mapValid = false;
-  }
-  return true;
+  return appendRecordLocked(record);
 }
 
 bool KoboCatalog::append(const KoboBookRecord& record) {
   std::lock_guard<std::mutex> lock(mutex);
   if (!open_ || !validContentId(record.contentId) || catalogCount == UINT16_MAX) return false;
-  const uint32_t offset = HEADER_SIZE + static_cast<uint32_t>(catalogCount) * sizeof(KoboBookRecord);
-  if (!writeRecordAt(offset, record)) return false;
-  catalogCount++;
-  if (!writeCatalogHeader()) return false;
-  if (!insertMapEntry(record.contentId, offset)) {
-    if (!mapLinear) LOG_ERR("KOBO", "Map append failed; lookups will scan");
-    mapValid = false;
+  // NewEntitlement can repeat an id already created by a tag stub or another
+  // feed row; overwrite that row instead of appending a duplicate.
+  uint16_t index = 0;
+  uint32_t offset = 0;
+  if (findMap(record.contentId, index, offset)) {
+    return writeRecordAt(offset, record);
   }
-  return true;
+  return appendRecordLocked(record);
 }
 
-void KoboCatalog::finishSync() {
+bool KoboCatalog::finishSync() {
   std::lock_guard<std::mutex> lock(mutex);
-  if (!open_) return;
+  if (!open_) return false;
   // The catalog is the source of truth for the shelf; push its header and
   // records before the sync returns to the UI.
-  catalogFile.flush();
-  if (mapLinear) return;
-  // Nothing was appended since the map was last sorted.
-  if (mapValid && mapSortedCount == mapCount) return;
+  bool ok = catalogFile.sync();
+  if (!ok) LOG_ERR("KOBO", "Cannot sync catalog");
+  if (mapLinear) return ok;
   // Sort the appended map tail once. On failure lookups stay correct but
   // linear, so a large catalog remains usable at a slower speed.
-  if (!rebuildMap()) {
-    LOG_ERR("KOBO", "Map rebuild failed; using linear lookup");
-  } else {
-    mapFile.flush();
+  if (!mapValid || mapSortedCount != mapCount) {
+    if (!rebuildMap()) {
+      LOG_ERR("KOBO", "Map rebuild failed; using linear lookup");
+      return ok;
+    }
   }
+  if (!mapFile.sync()) {
+    LOG_ERR("KOBO", "Cannot sync catalog map");
+    ok = false;
+  }
+  return ok;
 }
 
 bool KoboCatalog::validMapEntry(const uint8_t* raw) {
@@ -469,40 +488,40 @@ bool KoboCatalog::removeAll() {
 bool KoboCatalog::clearNewFlags() {
   std::lock_guard<std::mutex> lock(mutex);
   if (!open_) return false;
-  bool ok = true;
   for (uint16_t i = 0; i < catalogCount; i++) {
     const uint32_t offset = HEADER_SIZE + static_cast<uint32_t>(i) * sizeof(KoboBookRecord);
     KoboBookRecord record;
     if (!readRecordAt(offset, record)) return false;
     if ((record.flags & kobo_flags::NEW_SINCE_SYNC) == 0) continue;
     record.flags &= static_cast<uint8_t>(~kobo_flags::NEW_SINCE_SYNC);
-    if (!writeRecordAt(offset, record)) ok = false;
+    if (!writeRecordAt(offset, record)) return false;
   }
-  return ok;
+  return true;
 }
 
 bool KoboCatalog::appendShelf(const char* contentId, const char* shelfName) {
   if (shelfName == nullptr || shelfName[0] == '\0') return true;
   std::lock_guard<std::mutex> lock(mutex);
-  if (!open_) return false;
+  if (!open_ || !validContentId(contentId)) return false;
   uint16_t index = 0;
   uint32_t offset = 0;
-  if (!findMap(contentId, index, offset)) return true;  // shelf item for a book not in the catalog
+  if (!findMap(contentId, index, offset)) {
+    // A tag can be sent on an earlier page than its book's entitlement. Keep
+    // the membership in a hidden fixed-size stub row so the later entitlement
+    // reconciles it instead of dropping it after the tag token advances.
+    if (catalogCount == UINT16_MAX) return false;
+    KoboBookRecord stub{};
+    const size_t idLen = strlen(contentId);
+    memcpy(stub.contentId, contentId, idLen);
+    stub.contentId[idLen] = '\0';
+    stub.flags |= kobo_flags::SHELF_PENDING;
+    appendShelfName(stub, shelfName);
+    return appendRecordLocked(stub);
+  }
   KoboBookRecord record;
   if (!readRecordAt(offset, record)) return false;
   if (shelfContains(record.shelf, shelfName)) return true;
-  const size_t used = strlen(record.shelf);
-  const size_t nameLen = strlen(shelfName);
-  if (used > 0) {
-    if (used + 2 + nameLen >= sizeof(record.shelf)) return true;
-    memcpy(record.shelf + used, ", ", 2);
-    memcpy(record.shelf + used + 2, shelfName, nameLen);
-    record.shelf[used + 2 + nameLen] = '\0';
-  } else {
-    const size_t n = nameLen < sizeof(record.shelf) - 1 ? nameLen : sizeof(record.shelf) - 1;
-    memcpy(record.shelf, shelfName, n);
-    record.shelf[n] = '\0';
-  }
+  appendShelfName(record, shelfName);
   return writeRecordAt(offset, record);
 }
 
@@ -521,20 +540,19 @@ bool KoboCatalog::setLocalPath(const char* contentId, const char* path) {
   return writeRecordAt(offset, record);
 }
 
-bool KoboCatalog::markRemoved(const char* contentId, const bool removed) {
+bool KoboCatalog::hasPendingDownload() {
   std::lock_guard<std::mutex> lock(mutex);
   if (!open_) return false;
-  uint16_t index = 0;
-  uint32_t offset = 0;
-  if (!findMap(contentId, index, offset)) return true;
-  KoboBookRecord record;
-  if (!readRecordAt(offset, record)) return false;
-  if (removed) {
-    record.flags |= kobo_flags::REMOVED;
-  } else {
-    record.flags &= static_cast<uint8_t>(~kobo_flags::REMOVED);
+  for (uint16_t i = 0; i < catalogCount; i++) {
+    KoboBookRecord record;
+    if (!readRecordAt(HEADER_SIZE + static_cast<uint32_t>(i) * sizeof(KoboBookRecord), record)) return false;
+    const bool hasPath = record.localPath[0] != '\0';
+    if (kobo::needsDownload((record.flags & kobo_flags::REMOVED) != 0, hasPath,
+                            hasPath && Storage.exists(record.localPath), (record.flags & kobo_flags::SHELF_PENDING) != 0)) {
+      return true;
+    }
   }
-  return writeRecordAt(offset, record);
+  return false;
 }
 
 bool KoboCatalog::contentIdForPath(const std::string& path, std::string& out) {
@@ -571,11 +589,60 @@ bool KoboCatalog::setPathLink(const std::string& path, const std::string& conten
   content += '\n';
   content += path;
   content += '\n';
+
+  // Write a sibling temporary file and replace atomically. A failed write or
+  // close must not truncate a link that the reader may still be using.
+  const std::string temporary = std::string(name) + ".tmp";
+  if (Storage.exists(temporary.c_str()) && !Storage.remove(temporary.c_str())) return false;
   HalFile file;
-  if (!Storage.openFileForWrite("KOBO", name, file)) return false;
-  const bool ok = file.write(content.data(), content.size()) == content.size();
-  file.close();
-  return ok;
+  if (!Storage.openFileForWrite("KOBO", temporary, file)) return false;
+  bool ok = file.write(content.data(), content.size()) == content.size();
+  if (!file.close()) ok = false;
+  if (!ok || !Storage.replaceFile(temporary.c_str(), name)) {
+    Storage.remove(temporary.c_str());
+    return false;
+  }
+  return true;
+}
+
+bool KoboCatalog::removePathLink(const std::string& path) {
+  char name[48];
+  const size_t hash = std::hash<std::string>{}(path);
+  snprintf(name, sizeof(name), "%s/%08lx.txt", LINKS_DIRECTORY, static_cast<unsigned long>(hash));
+  if (!Storage.exists(name)) return true;
+  return Storage.remove(name);
+}
+
+bool KoboCatalog::movePathLink(const std::string& oldPath, const std::string& newPath, std::string& contentId) {
+  contentId.clear();
+  std::string foundId;
+  if (!contentIdForPath(oldPath, foundId)) return false;
+  if (oldPath == newPath) {
+    contentId = std::move(foundId);
+    return true;
+  }
+  char destinationName[48];
+  const size_t destinationHash = std::hash<std::string>{}(newPath);
+  snprintf(destinationName, sizeof(destinationName), "%s/%08lx.txt", LINKS_DIRECTORY,
+           static_cast<unsigned long>(destinationHash));
+  if (Storage.exists(destinationName)) {
+    std::string destinationId;
+    if (!contentIdForPath(newPath, destinationId) || destinationId != foundId) return false;
+    // The destination already identifies the same book; only the old name
+    // needs to go. Never replace a different book's mapping.
+    if (!removePathLink(oldPath)) return false;
+    contentId = std::move(foundId);
+    return true;
+  }
+  if (!setPathLink(newPath, foundId)) return false;
+  if (!removePathLink(oldPath)) {
+    // Keep the old link authoritative if removal fails; roll back the new link
+    // so the reader never resolves the moved path to a different book.
+    removePathLink(newPath);
+    return false;
+  }
+  contentId = std::move(foundId);
+  return true;
 }
 
 #endif  // CROSSPOINT_KOBO_SYNC

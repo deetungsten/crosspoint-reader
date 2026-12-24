@@ -32,6 +32,9 @@ namespace kobo_flags {
 inline constexpr uint8_t NEW_SINCE_SYNC = 1u << 0;
 inline constexpr uint8_t DOWNLOADED = 1u << 1;
 inline constexpr uint8_t REMOVED = 1u << 2;
+// A tag referenced this content id before its entitlement arrived; the row is
+// hidden from the shelf and auto-download until a feed entitlement fills it in.
+inline constexpr uint8_t SHELF_PENDING = 1u << 3;
 }  // namespace kobo_flags
 
 // Persistent index of books seen in the calibre-web Kobo feed plus the
@@ -64,7 +67,7 @@ class KoboCatalog {
   // Append a record known to be new (first-sync fast path): no map search and
   // no sorted-map shift. finishSync() sorts the map once after the feed.
   bool append(const KoboBookRecord& record);
-  void finishSync();
+  bool finishSync();
   // True when open() had to recreate the catalog (format bump or corruption).
   // The caller must drop the sync token so the server re-sends the library.
   bool wasReset() const { return resetDetected; }
@@ -76,12 +79,17 @@ class KoboCatalog {
   bool clearNewFlags();
   bool appendShelf(const char* contentId, const char* shelfName);
   bool setLocalPath(const char* contentId, const char* path);
-  bool markRemoved(const char* contentId, bool removed);
+  bool hasPendingDownload();
+  static constexpr uint16_t clampCatalogCount(const uint32_t count) {
+    return count > UINT16_MAX ? UINT16_MAX : static_cast<uint16_t>(count);
+  }
 
   // Path -> content id link used by the reader. The link file also stores the
   // path so a std::hash collision cannot attach progress to the wrong book.
   static bool contentIdForPath(const std::string& path, std::string& out);
   static bool setPathLink(const std::string& path, const std::string& contentId);
+  static bool movePathLink(const std::string& oldPath, const std::string& newPath, std::string& contentId);
+  static bool removePathLink(const std::string& path);
 
  private:
   struct MapEntry {
@@ -99,6 +107,7 @@ class KoboCatalog {
   void invalidateMap();
   bool findMap(const char* contentId, uint16_t& index, uint32_t& offset);
   bool insertMapEntry(const char* contentId, uint32_t offset);
+  bool appendRecordLocked(const KoboBookRecord& record);
   static bool validMapEntry(const uint8_t* raw);
   bool writeRecordAt(uint32_t offset, const KoboBookRecord& record);
   bool readRecordAt(uint32_t offset, KoboBookRecord& record);

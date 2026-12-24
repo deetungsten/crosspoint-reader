@@ -36,6 +36,7 @@ class KoboSyncActionActivity final : public Activity {
   void onWifiSelectionComplete(bool connected);
   void runAction();
   void finishAction();
+  static bool pollSyncCancel(void* user);
 };
 
 #endif  // CROSSPOINT_KOBO_SYNC

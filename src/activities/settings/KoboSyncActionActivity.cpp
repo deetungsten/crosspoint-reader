@@ -12,7 +12,9 @@
 
 #include <cstdio>
 
+#include "KoboCatalog.h"
 #include "KoboCredentialStore.h"
+#include "KoboDownloadPlan.h"
 #include "KoboSyncClient.h"
 #include "MappedInputManager.h"
 #include "activities/library/KoboShelfActivity.h"
@@ -20,6 +22,7 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "network/KoboSyncService.h"
+#include "util/TaskWatchdog.h"
 
 void KoboSyncActionActivity::onEnter() {
   Activity::onEnter();
@@ -69,7 +72,7 @@ void KoboSyncActionActivity::runAction() {
     return;
   }
 
-  const auto result = KoboSyncService::runFullSync(/*headless=*/false);
+  const auto result = KoboSyncService::runFullSync(/*headless=*/false, {}, pollSyncCancel, this);
   if (result.error == KoboSyncClient::OK) {
     char message[64];
     snprintf(message, sizeof(message), tr(STR_KOBO_BOOKS_SYNCED), static_cast<unsigned>(result.books));
@@ -82,9 +85,19 @@ void KoboSyncActionActivity::runAction() {
   }
   requestUpdate(true);
 
-  // New rows are waiting on SD; hand off to the shelf so the shared download
-  // screen can show per-book progress. The success screen stays underneath.
-  if (result.error == KoboSyncClient::OK && result.books > 0 && KOBO_STORE.getAutoDownload()) {
+  // New rows or previously-missing catalog files are waiting on SD; hand off
+  // to the shelf so the shared download screen can show per-book progress. The
+  // success screen stays underneath.
+  bool hasMissingRows = false;
+  if (result.error == KoboSyncClient::OK && KOBO_STORE.getAutoDownload() && result.books == 0) {
+    KoboCatalog catalog;
+    if (catalog.open()) {
+      hasMissingRows = catalog.hasPendingDownload();
+      catalog.close();
+    }
+  }
+  if (result.error == KoboSyncClient::OK &&
+      kobo::shouldOpenShelfForAutoDownload(KOBO_STORE.getAutoDownload(), result.books > 0, hasMissingRows)) {
     auto shelf = makeUniqueNoThrow<KoboShelfActivity>(renderer, mappedInput, /*resumeDownloads=*/true);
     if (!shelf) {
       LOG_ERR("KOBO", "OOM: Kobo shelf for auto-download");
@@ -92,6 +105,14 @@ void KoboSyncActionActivity::runAction() {
     }
     activityManager.pushActivity(std::move(shelf));
   }
+}
+
+bool KoboSyncActionActivity::pollSyncCancel(void* user) {
+  auto* self = static_cast<KoboSyncActionActivity*>(user);
+  resetTaskWatchdogIfSubscribed();
+  self->mappedInput.update(true);
+  return self->mappedInput.wasPressed(MappedInputManager::Button::Back) ||
+         self->mappedInput.wasReleased(MappedInputManager::Button::Back) || self->mappedInput.wasHomeGesture();
 }
 
 void KoboSyncActionActivity::loop() {

@@ -65,11 +65,10 @@ class KoboShelfActivity final : public CatalogActivity {
   void openSettings();
   void loadRows();
   void showCatalog(bool allowAutoDownload = true);
+  bool refreshCatalogBestEffort();
+  static bool pollAutoSyncCancel(void* user);
   void releaseRowStorage();
   void downloadBook(size_t index);
-  std::string downloadDestination(const kobo::Metadata& metadata) const;
-  KoboSyncClient::Error prepareDownload(const KoboBookRecord& record, kobo::Metadata& metadata,
-                                        std::string& destination, bool& alreadyDownloaded);
   HttpDownloader::DownloadError startBookDownload(const KoboBookRecord& record, const kobo::Metadata& metadata,
                                                   const std::string& destination, const char* status);
   bool needsAutoDownload(const KoboBookRecord& record) const;

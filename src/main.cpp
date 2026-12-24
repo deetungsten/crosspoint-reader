@@ -489,7 +489,7 @@ static void maybeRunPreSleepSync(const bool fromTimeout) {
     renderer.displayBuffer();
   }
 
-  if (!KoboSyncService::probeEndpoint(kobo::PRE_SLEEP_PROBE_BUDGET_MS)) {
+  if (!KoboSyncService::probeEndpoint(kobo::PRE_SLEEP_PROBE_BUDGET_MS, preSleepSyncCancelled, nullptr)) {
     LOG_DBG("KOBO", "Pre-sleep sync: probe failed, sleeping");
     return;
   }

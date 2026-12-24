@@ -195,7 +195,8 @@ void KoboStatusSyncActivity::uploadLocal() {
 
   const uint16_t basisPoints = static_cast<uint16_t>(localProgress * 10000.0f + 0.5f);
   const kobo::ReadStatus status = kobo::readStatusFor(basisPoints);
-  const auto result = KoboSyncClient::putReadingState(contentId, localProgress * 100.0f, status, "");
+  const auto result = KoboSyncClient::putReadingState(contentId, localProgress * 100.0f, status, "", nullptr, nullptr,
+                                                      &remote);
   if (result != KoboSyncClient::OK) {
     finishWith(State::FAILED, KoboSyncClient::errorString(result));
     return;

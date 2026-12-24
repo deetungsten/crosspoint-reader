@@ -74,6 +74,8 @@ class KoboCredentialStore : public PersistableStore<KoboCredentialStore> {
   void setLastSync(const std::string& token, int64_t epochSeconds);
   const std::string& getLastSyncToken() const { return lastSyncToken; }
   int64_t getLastSyncTime() const { return lastSyncTime; }
+  // Clears the server cursor/cookie/time only; a queued close-time upload
+  // survives catalog recovery and is cleared by credential identity changes.
   void clearSyncState();
 
   void setCookie(const std::string& value);

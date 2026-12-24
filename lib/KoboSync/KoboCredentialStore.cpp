@@ -125,8 +125,12 @@ bool KoboCredentialStore::setEndpoint(const std::string& value, const bool useUr
   if (useUrlToken && !splitToken.empty() && splitToken != authToken) {
     authToken = splitToken;
     clearSyncState();
+    clearPendingUpload();
   }
-  if (next != endpoint) clearSyncState();
+  if (next != endpoint) {
+    clearSyncState();
+    clearPendingUpload();
+  }
   endpoint = std::move(next);
   return true;
 }
@@ -143,7 +147,10 @@ void KoboCredentialStore::setAuthToken(const std::string& value) {
   std::string next = bounded(value, MAX_TOKEN);
   while (!next.empty() && (next.back() == ' ' || next.back() == '\t')) next.pop_back();
   while (!next.empty() && (next.front() == ' ' || next.front() == '\t')) next.erase(next.begin());
-  if (next != authToken) clearSyncState();
+  if (next != authToken) {
+    clearSyncState();
+    clearPendingUpload();
+  }
   authToken = std::move(next);
 }
 
@@ -156,7 +163,6 @@ void KoboCredentialStore::clearSyncState() {
   lastSyncToken.clear();
   cookie.clear();
   lastSyncTime = 0;
-  clearPendingUpload();
 }
 
 bool KoboCredentialStore::consumeSkipOpenSync() {
@@ -190,6 +196,7 @@ void KoboCredentialStore::clearCredentials() {
   endpoint.clear();
   authToken.clear();
   clearSyncState();
+  clearPendingUpload();
   saveToFile();
   LOG_DBG("KOBO", "Cleared Kobo credentials");
 }

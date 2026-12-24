@@ -9,6 +9,7 @@
 
 #include "KoboFeedParser.h"
 #include "KoboSyncTime.h"
+#include "HalStorage.h"
 
 namespace {
 
@@ -16,7 +17,19 @@ struct Collected {
   std::vector<kobo::FeedEntry> entries;
 };
 
-void collect(void* ctx, const kobo::FeedEntry& entry) { static_cast<Collected*>(ctx)->entries.push_back(entry); }
+bool collect(void* ctx, const kobo::FeedEntry& entry) {
+  static_cast<Collected*>(ctx)->entries.push_back(entry);
+  return true;
+}
+
+struct StopAfterFirst {
+  int calls = 0;
+};
+
+bool stopAfterFirst(void* ctx, const kobo::FeedEntry&) {
+  static_cast<StopAfterFirst*>(ctx)->calls++;
+  return false;
+}
 
 std::string readFixture() {
   std::ifstream file(KOBO_FIXTURE_PATH, std::ios::binary);
@@ -156,6 +169,104 @@ TEST(KoboFeedParserTest, ChunkBoundariesDoNotChangeResult) {
     EXPECT_EQ(whole[i].progressBp, bytes[i].progressBp);
     EXPECT_EQ(whole[i].progressBp, odd[i].progressBp);
   }
+}
+
+TEST(KoboFeedParserTest, EmitsEveryTagItemWithoutSilentCap) {
+  std::string json = "[{\"NewTag\":{\"Tag\":{\"Id\":\"33333333-3333-4333-8333-333333333333\",\"Name\":\"BigShelf\",\"Items\":[";
+  for (int i = 0; i < 513; i++) {
+    if (i) json += ",";
+    char id[64];
+    snprintf(id, sizeof(id), "11111111-1111-4111-8111-%012d", i);
+    json += "{\"RevisionId\":\"";
+    json += id;
+    json += "\"}";
+  }
+  json += "]}}}]";
+  const auto entries = parse(json);
+  ASSERT_EQ(entries.size(), 513u);
+  EXPECT_TRUE(std::all_of(entries.begin(), entries.end(),
+                          [](const kobo::FeedEntry& entry) { return entry.kind == kobo::EntryKind::Tag; }));
+  EXPECT_STREQ(entries.front().contentId, "11111111-1111-4111-8111-000000000000");
+  EXPECT_STREQ(entries.back().contentId, "11111111-1111-4111-8111-000000000512");
+}
+
+TEST(KoboFeedParserTest, TagItemStorageFailureIsAnError) {
+  fake::reset();
+  fake::failWrite = 0;
+  const std::string json =
+      "[{\"NewTag\":{\"Tag\":{\"Id\":\"33333333-3333-4333-8333-333333333333\",\"Name\":\"BigShelf\","
+      "\"Items\":[{\"RevisionId\":\"11111111-1111-4111-8111-111111111111\"}]}}}]";
+  Collected collected;
+  KoboFeedParser parser(collect, &collected);
+  parser.feed(json.data(), json.size());
+  EXPECT_TRUE(parser.hasError());
+}
+
+TEST(KoboFeedParserTest, TagOpenFailureRemovesStaleSpillFile) {
+  fake::reset();
+  fake::add("/kobo_sync_tags.tmp", "stale");
+  fake::failOpenPath = "/kobo_sync_tags.tmp";
+  const std::string json =
+      "[{\"NewTag\":{\"Tag\":{\"Id\":\"33333333-3333-4333-8333-333333333333\",\"Name\":\"BigShelf\","
+      "\"Items\":[{\"RevisionId\":\"11111111-1111-4111-8111-111111111111\"}]}}}]";
+  Collected collected;
+  KoboFeedParser parser(collect, &collected);
+  parser.feed(json.data(), json.size());
+  EXPECT_TRUE(parser.hasError());
+  EXPECT_FALSE(Storage.exists("/kobo_sync_tags.tmp"));
+}
+
+TEST(KoboFeedParserTest, DestroyedParserRemovesPartialTagSpillFile) {
+  fake::reset();
+  const std::string json =
+      "[{\"NewTag\":{\"Tag\":{\"Id\":\"33333333-3333-4333-8333-333333333333\",\"Name\":\"BigShelf\","
+      "\"Items\":[{\"RevisionId\":\"11111111-1111-4111-8111-111111111111\"}]";
+  {
+    Collected collected;
+    KoboFeedParser parser(collect, &collected);
+    parser.feed(json.data(), json.size());
+    ASSERT_TRUE(Storage.exists("/kobo_sync_tags.tmp"));
+  }
+  EXPECT_FALSE(Storage.exists("/kobo_sync_tags.tmp"));
+}
+
+TEST(KoboFeedParserTest, CallbackFailureStopsFeedAndIsAnError) {
+  const std::string json = readFixture();
+  StopAfterFirst stop;
+  KoboFeedParser parser(stopAfterFirst, &stop);
+  parser.feed(json.data(), json.size());
+  EXPECT_TRUE(parser.hasError());
+  EXPECT_EQ(stop.calls, 1);
+}
+
+TEST(KoboFeedParserTest, TagCallbackFailureStopsRemainingItems) {
+  fake::reset();
+  const std::string json =
+      "[{\"NewTag\":{\"Tag\":{\"Id\":\"33333333-3333-4333-8333-333333333333\",\"Name\":\"BigShelf\","
+      "\"Items\":[{\"RevisionId\":\"11111111-1111-4111-8111-111111111111\"},"
+      "{\"RevisionId\":\"22222222-2222-4222-8222-222222222222\"}]}}}]";
+  StopAfterFirst stop;
+  KoboFeedParser parser(stopAfterFirst, &stop);
+  parser.feed(json.data(), json.size());
+  EXPECT_TRUE(parser.hasError());
+  EXPECT_EQ(stop.calls, 1);
+  EXPECT_FALSE(Storage.exists("/kobo_sync_tags.tmp"));
+}
+
+TEST(KoboFeedParserTest, BookCallbackFailureDoesNotSpillLaterTagItems) {
+  fake::reset();
+  const std::string json =
+      "[{\"NewEntitlement\":{\"BookEntitlement\":{\"Id\":\"11111111-1111-4111-8111-111111111111\"},"
+      "\"BookMetadata\":{\"Title\":\"One\"}}},"
+      "{\"NewTag\":{\"Tag\":{\"Id\":\"33333333-3333-4333-8333-333333333333\",\"Name\":\"BigShelf\","
+      "\"Items\":[{\"RevisionId\":\"22222222-2222-4222-8222-222222222222\"}]}}}]";
+  StopAfterFirst stop;
+  KoboFeedParser parser(stopAfterFirst, &stop);
+  parser.feed(json.data(), json.size());
+  EXPECT_TRUE(parser.hasError());
+  EXPECT_EQ(stop.calls, 1);
+  EXPECT_EQ(fake::writesByPath["/kobo_sync_tags.tmp"], 0u);
+  EXPECT_FALSE(Storage.exists("/kobo_sync_tags.tmp"));
 }
 
 TEST(KoboFeedParserTest, EmptyArrayFinishesCleanly) {

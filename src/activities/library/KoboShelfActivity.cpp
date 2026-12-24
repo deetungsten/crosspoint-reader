@@ -30,15 +30,14 @@
 #include "components/UITheme.h"
 #include "components/icons/listIcons.h"
 #include "network/HttpDownloader.h"
-#include "util/OpdsFilename.h"
+#include "network/KoboDownloadUtils.h"
+#include "util/TaskWatchdog.h"
 
 namespace fui = freeink::ui;
 
 namespace {
-void appendKoboHeaders(std::vector<HttpDownloader::Header>& headers) {
-  if (!KOBO_STORE.getCookie().empty()) headers.push_back({"Cookie", KOBO_STORE.getCookie()});
-  headers.push_back({"x-kobo-device-id", KOBO_STORE.getDeviceId()});
-}
+constexpr uint32_t SHELF_SYNC_REQUEST_TIMEOUT_MS = 5000;
+constexpr uint32_t SHELF_SYNC_TOTAL_BUDGET_MS = 12000;
 }  // namespace
 
 void KoboShelfActivity::onEnter() {
@@ -90,33 +89,43 @@ void KoboShelfActivity::startBrowse() {
   // Auto-sync is best effort: use an existing connection, never bring one up.
   const bool autoSync = !skipSync && wifiConnected();
 
-  if (autoSync) {
-    state = State::LOADING;
-    statusMessage = tr(STR_KOBO_SYNCING);
-    requestUpdateAndWait();
-  }
-
   if (!catalog.isOpen() && !catalog.open()) {
     fail(StrId::STR_MEMORY_ERROR);
     return;
   }
 
-  // "Sync Now" already fetched the feed; go straight to the downloads it left
-  // pending instead of asking the server for the same page set again.
-  bool syncOk = true;
-  if (autoSync) {
-    KoboSyncClient::SyncStats stats;
-    const auto result = KoboSyncClient::syncCatalog(catalog, stats);
-    syncOk = result == KoboSyncClient::OK;
-    if (!syncOk) {
-      // A failed background sync must not hide the catalog already on SD.
-      LOG_ERR("KOBO", "Shelf sync failed: %d", static_cast<int>(result));
-    }
+  if (!autoSync) {
+    showCatalog(true);
+    return;
   }
 
+  // Paint the catalog already on SD first; a dead server must not hide it or
+  // make opening the shelf wait for the network.
+  showCatalog(false);
+  requestUpdateAndWait();
+  const bool syncOk = refreshCatalogBestEffort();
   // Skip the download batch when the feed could not be refreshed; it would
   // retry the same failing server once per missing book.
   showCatalog(syncOk);
+}
+
+bool KoboShelfActivity::refreshCatalogBestEffort() {
+  KoboSyncClient::SyncStats stats;
+  const auto result = KoboSyncClient::syncCatalog(catalog, stats, pollAutoSyncCancel, this,
+                                                  SHELF_SYNC_REQUEST_TIMEOUT_MS, SHELF_SYNC_TOTAL_BUDGET_MS);
+  if (result != KoboSyncClient::OK) {
+    LOG_ERR("KOBO", "Shelf sync failed: %d", static_cast<int>(result));
+    return false;
+  }
+  return true;
+}
+
+bool KoboShelfActivity::pollAutoSyncCancel(void* user) {
+  auto* self = static_cast<KoboShelfActivity*>(user);
+  resetTaskWatchdogIfSubscribed();
+  self->mappedInput.update(true);
+  return self->mappedInput.wasPressed(MappedInputManager::Button::Back) ||
+         self->mappedInput.wasReleased(MappedInputManager::Button::Back) || self->mappedInput.wasHomeGesture();
 }
 
 void KoboShelfActivity::showCatalog(const bool allowAutoDownload) {
@@ -164,7 +173,7 @@ void KoboShelfActivity::loadRows() {
     KoboBookRecord record;
     const bool read = catalog.readAt(static_cast<uint16_t>(scanned), record);
     scanned++;
-    if (!read || (record.flags & kobo_flags::REMOVED) != 0) continue;
+    if (!read || (record.flags & (kobo_flags::REMOVED | kobo_flags::SHELF_PENDING)) != 0) continue;
 
     books.push_back(record);
     std::string label = record.title;
@@ -249,55 +258,6 @@ void KoboShelfActivity::buildScreen(UiScreen& screen) {
   screen.list(props);
 }
 
-std::string KoboShelfActivity::downloadDestination(const kobo::Metadata& metadata) const {
-  const char* folder = SETTINGS.opdsDownloadFolder;
-  bool haveFolder = folder[0] != '\0';
-  if (haveFolder && !Storage.exists(folder) && !Storage.mkdir(folder)) {
-    LOG_ERR("KOBO", "mkdir failed for %s, using SD root", folder);
-    haveFolder = false;
-  }
-
-  std::string path;
-  if (haveFolder) {
-    path = folder;
-    path += '/';
-  } else {
-    path = "/";
-  }
-  path +=
-      opdsBookFilename(metadata.author, metadata.title, static_cast<OpdsFilenameFormat>(SETTINGS.opdsFilenameFormat));
-  return path;
-}
-
-KoboSyncClient::Error KoboShelfActivity::prepareDownload(const KoboBookRecord& record, kobo::Metadata& metadata,
-                                                         std::string& destination, bool& alreadyDownloaded) {
-  alreadyDownloaded = false;
-  const auto result = KoboSyncClient::fetchMetadata(record.contentId, metadata);
-  if (result != KoboSyncClient::OK) return result;
-  if (metadata.title[0] == '\0') std::memcpy(metadata.title, record.title, sizeof(metadata.title));
-  if (metadata.author[0] == '\0') std::memcpy(metadata.author, record.author, sizeof(metadata.author));
-  if (metadata.downloadUrl[0] == '\0') return KoboSyncClient::NOT_FOUND;
-
-  destination = downloadDestination(metadata);
-  // Two books can sanitize to the same "Author - Title.epub". Keep the
-  // existing file (and its link) only when it is this same content id.
-  if (Storage.exists(destination.c_str())) {
-    std::string linkedId;
-    if (KoboCatalog::contentIdForPath(destination, linkedId) && linkedId == record.contentId) {
-      alreadyDownloaded = true;
-      return KoboSyncClient::OK;
-    }
-    destination = kobo::withContentSuffix(destination, record.contentId);
-  }
-  if (Storage.exists(destination.c_str())) {
-    std::string linkedId;
-    if (KoboCatalog::contentIdForPath(destination, linkedId) && linkedId == record.contentId) {
-      alreadyDownloaded = true;
-    }
-  }
-  return KoboSyncClient::OK;
-}
-
 HttpDownloader::DownloadError KoboShelfActivity::startBookDownload(const KoboBookRecord& record,
                                                                    const kobo::Metadata& metadata,
                                                                    const std::string& destination,
@@ -310,7 +270,7 @@ HttpDownloader::DownloadError KoboShelfActivity::startBookDownload(const KoboBoo
 
   beginDownload(status != nullptr ? status : metadata.title);
   std::vector<HttpDownloader::Header> headers;
-  appendKoboHeaders(headers);
+  kobosync::appendHeaders(headers);
   return downloadFile(metadata.downloadUrl, destination, "", "", headers);
 }
 
@@ -323,7 +283,7 @@ void KoboShelfActivity::downloadBook(const size_t index) {
   kobo::Metadata metadata;
   std::string destination;
   bool alreadyDownloaded = false;
-  const auto prepared = prepareDownload(record, metadata, destination, alreadyDownloaded);
+  const auto prepared = kobosync::prepareDownload(record, metadata, destination, alreadyDownloaded);
   if (prepared != KoboSyncClient::OK) {
     errorMessage = KoboSyncClient::errorString(prepared);
     state = State::ERROR;
@@ -435,7 +395,8 @@ void KoboShelfActivity::openSettings() {
 bool KoboShelfActivity::needsAutoDownload(const KoboBookRecord& record) const {
   const bool hasPath = record.localPath[0] != '\0';
   return kobo::needsDownload((record.flags & kobo_flags::REMOVED) != 0, hasPath,
-                             hasPath && Storage.exists(record.localPath));
+                             hasPath && Storage.exists(record.localPath),
+                             (record.flags & kobo_flags::SHELF_PENDING) != 0);
 }
 
 void KoboShelfActivity::maybeStartAutoDownload() {
@@ -496,14 +457,13 @@ KoboShelfActivity::AutoDownloadResult KoboShelfActivity::downloadAutoRecord(cons
   kobo::Metadata metadata;
   std::string destination;
   bool alreadyDownloaded = false;
-  const auto prepared = prepareDownload(record, metadata, destination, alreadyDownloaded);
+  const auto prepared = kobosync::prepareDownload(record, metadata, destination, alreadyDownloaded);
   if (prepared != KoboSyncClient::OK) {
     LOG_ERR("KOBO", "Auto-download metadata failed for %s: %d", record.contentId, static_cast<int>(prepared));
-    // A missing or unsupported book is permanent; do not let it block the
-    // rest of the library on every visit.
-    return prepared == KoboSyncClient::NOT_FOUND || prepared == KoboSyncClient::JSON_ERROR
-               ? AutoDownloadResult::Skip
-               : AutoDownloadResult::Failed;
+    const auto outcome = kobosync::classifyMetadataError(prepared);
+    if (outcome == kobosync::DownloadOutcome::Skipped) return AutoDownloadResult::Skip;
+    if (outcome == kobosync::DownloadOutcome::Cancelled) return AutoDownloadResult::Cancelled;
+    return AutoDownloadResult::Failed;
   }
   if (alreadyDownloaded) {
     catalog.setLocalPath(record.contentId, destination.c_str());
@@ -533,16 +493,11 @@ KoboShelfActivity::AutoDownloadResult KoboShelfActivity::downloadAutoRecord(cons
   }
   if (downloadResult != HttpDownloader::OK) {
     LOG_ERR("KOBO", "Auto-download failed for %s: %d", record.contentId, static_cast<int>(downloadResult));
-    if (downloadResult == HttpDownloader::UNAUTHORIZED || downloadResult == HttpDownloader::FILE_ERROR) {
-      return AutoDownloadResult::Failed;
+    const auto outcome = kobosync::classifyDownloadError(downloadResult, kobosync::heapAllowsTls());
+    if (outcome == kobosync::DownloadOutcome::Cancelled) {
+      return downloadCancelGoesHome() ? AutoDownloadResult::CancelledHome : AutoDownloadResult::Cancelled;
     }
-    if (downloadResult == HttpDownloader::HTTP_ERROR) {
-      const int status = HttpDownloader::lastStatus();
-      const bool heapOk = ESP.getFreeHeap() >= HttpDownloader::MIN_TLS_FREE_HEAP &&
-                          ESP.getMaxAllocHeap() >= HttpDownloader::MIN_TLS_MAX_ALLOC;
-      // A deleted book is per-row; a low-heap or 5xx failure is systemic.
-      if (heapOk && (status == 404 || status == 410)) return AutoDownloadResult::Skip;
-    }
+    if (outcome == kobosync::DownloadOutcome::Skipped) return AutoDownloadResult::Skip;
     return AutoDownloadResult::Failed;
   }
 

@@ -79,6 +79,8 @@ struct Metadata {
 struct ReadingState {
   bool found = false;
   uint16_t progressBp = 0;
+  bool hasContentSourceProgressPercent = false;
+  float contentSourceProgressPercent = 0.0f;
   ReadStatus readStatus = ReadStatus::Unread;
   uint32_t lastModified = 0;
   char locationValue[LOCATION_MAX] = {};

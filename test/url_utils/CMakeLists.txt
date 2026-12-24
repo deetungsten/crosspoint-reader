@@ -1,5 +1,6 @@
 add_executable(UrlUtilsTest
   UrlUtilsTest.cpp
+  UrlRedactionTest.cpp
   ${REPO_ROOT}/src/util/UrlUtils.cpp
 )
 

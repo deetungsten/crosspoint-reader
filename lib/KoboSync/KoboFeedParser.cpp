@@ -9,8 +9,11 @@
 #include "KoboFeedParser.h"
 #include "KoboText.h"
 #include "KoboSyncTime.h"
+#include "HalStorage.h"
 
 namespace {
+
+constexpr char kTagTempPath[] = "/kobo_sync_tags.tmp";
 
 void copyField(char* dst, const size_t cap, const char* src, const size_t len) {
   if (cap == 0) return;
@@ -44,6 +47,10 @@ KoboFeedParser::KoboFeedParser(EntryCallback cb, void* context)
       callback(cb),
       callbackContext(context) {}
 
+KoboFeedParser::~KoboFeedParser() {
+  if (Storage.exists(kTagTempPath)) Storage.remove(kTagTempPath);
+}
+
 void KoboFeedParser::reset() {
   parser.reset();
   depth = 0;
@@ -53,14 +60,18 @@ void KoboFeedParser::reset() {
   pendingSize = 0;
   itemId[0] = '\0';
   tagItemCount = 0;
+  tagError = false;
+  callbackError = false;
   entries = 0;
   progressSet = false;
   done = false;
+  discardTagBuffer();
 }
 
 void KoboFeedParser::feed(const char* data, const size_t len) {
-  if (done || parser.hasError()) return;
+  if (done || tagError || callbackError || parser.hasError()) return;
   parser.feed(data, len);
+  if ((tagError || callbackError || parser.hasError()) && Storage.exists(kTagTempPath)) discardTagBuffer();
 }
 
 void KoboFeedParser::setKey(const char* key, const size_t len) {
@@ -122,6 +133,7 @@ void KoboFeedParser::pop() {
 }
 
 void KoboFeedParser::beginEntry(const char* key, const size_t len) {
+  discardTagBuffer();
   entry = kobo::FeedEntry{};
   progressSet = false;
   pendingUrl[0] = '\0';
@@ -137,23 +149,120 @@ void KoboFeedParser::beginEntry(const char* key, const size_t len) {
     entry.kind = kobo::EntryKind::Book;
     entry.isNew = keyEquals(key, len, "NewEntitlement");
   }
+  if (entry.kind == kobo::EntryKind::Tag && !tagError && !callbackError && !beginTagBuffer()) failTagBuffer();
 }
 
 void KoboFeedParser::emitEntry() {
-  if (entry.contentId[0] == '\0') return;
+  if (tagError || callbackError || entry.contentId[0] == '\0') return;
   if (entry.kind == kobo::EntryKind::Tag) return;  // tags emit one event per item
   entries++;
-  if (callback) callback(callbackContext, entry);
+  if (callback && !callback(callbackContext, entry)) callbackError = true;
+}
+
+bool KoboFeedParser::beginTagBuffer() {
+  tagItemCount = 0;
+  if (Storage.exists(kTagTempPath) && !Storage.remove(kTagTempPath)) return false;
+  HalFile file = Storage.open(kTagTempPath, O_CREAT | O_TRUNC | O_WRONLY);
+  if (!file) return false;
+  if (!file.close()) {
+    Storage.remove(kTagTempPath);
+    return false;
+  }
+  return true;
+}
+
+bool KoboFeedParser::appendTagItem(const char* id) {
+  const size_t len = strlen(id);
+  HalFile file = Storage.open(kTagTempPath, O_CREAT | O_APPEND | O_WRONLY);
+  if (!file) {
+    failTagBuffer();
+    return false;
+  }
+  bool ok = file.write(id, len) == len && file.write("\n", 1) == 1;
+  if (!file.close()) ok = false;
+  if (!ok) {
+    failTagBuffer();
+    return false;
+  }
+  tagItemCount++;
+  return true;
+}
+
+void KoboFeedParser::discardTagBuffer() {
+  tagItemCount = 0;
+  entry.contentId[0] = '\0';
+  if (Storage.exists(kTagTempPath) && !Storage.remove(kTagTempPath)) tagError = true;
+}
+
+void KoboFeedParser::failTagBuffer() {
+  tagError = true;
+  discardTagBuffer();
 }
 
 void KoboFeedParser::emitTagItems() {
-  for (uint8_t i = 0; i < tagItemCount; i++) {
-    copyField(entry.contentId, sizeof(entry.contentId), tagItemIds[i], strlen(tagItemIds[i]));
-    entries++;
-    if (callback) callback(callbackContext, entry);
+  if (tagError || callbackError) {
+    discardTagBuffer();
+    return;
   }
-  tagItemCount = 0;
-  entry.contentId[0] = '\0';
+  if (tagItemCount == 0) {
+    discardTagBuffer();
+    return;
+  }
+  HalFile file = Storage.open(kTagTempPath, O_RDONLY);
+  if (!file) {
+    failTagBuffer();
+    return;
+  }
+
+  char id[kobo::CONTENT_ID_MAX];
+  size_t len = 0;
+  bool ok = true;
+  auto emitId = [&]() {
+    if (len == 0) return;
+    id[len] = '\0';
+    copyField(entry.contentId, sizeof(entry.contentId), id, len);
+    entries++;
+    if (callback && !callback(callbackContext, entry)) callbackError = true;
+    len = 0;
+  };
+
+  char buffer[256];
+  for (;;) {
+    const int got = file.read(buffer, sizeof(buffer));
+    if (got < 0) {
+      ok = false;
+      break;
+    }
+    if (got == 0) break;
+    for (int i = 0; i < got; i++) {
+      const char c = buffer[i];
+      if (c == '\n') {
+        emitId();
+        if (callbackError) {
+          ok = false;
+          break;
+        }
+        continue;
+      }
+      if (len >= sizeof(id) - 1) {
+        ok = false;
+        break;
+      }
+      id[len++] = c;
+    }
+    if (!ok) break;
+  }
+  if (ok) emitId();
+  if (!file.close()) ok = false;
+  if (callbackError) {
+    discardTagBuffer();
+    return;
+  }
+  if (!ok) {
+    failTagBuffer();
+    return;
+  }
+  discardTagBuffer();
 }
 
 void KoboFeedParser::appendAuthor(const char* value, const size_t len) {
@@ -327,10 +436,8 @@ void KoboFeedParser::sOnObjectEnd(void* ctx) {
     self->pendingFormat[0] = '\0';
     self->pendingSize = 0;
   } else if (ended == Ctx::TagItem) {
-    if (self->itemId[0] != '\0' && self->tagItemCount < MAX_TAG_ITEMS) {
-      copyField(self->tagItemIds[self->tagItemCount], sizeof(self->tagItemIds[0]), self->itemId,
-                strlen(self->itemId));
-      self->tagItemCount++;
+    if (!self->callbackError && self->itemId[0] != '\0' && !self->appendTagItem(self->itemId)) {
+      self->tagError = true;
     }
     self->itemId[0] = '\0';
   } else if (ended == Ctx::Tag) {

@@ -4,6 +4,7 @@
 
 #if CROSSPOINT_KOBO_SYNC
 
+#include <Arduino.h>
 #include <ArduinoJson.h>
 #include <HalMemory.h>
 #include <I18n.h>
@@ -11,6 +12,7 @@
 #include <Memory.h>
 #include <SecureHttpClient.h>
 #include <TrustedTime.h>
+#include <UrlRedaction.h>
 
 #include <algorithm>
 #include <cctype>
@@ -18,9 +20,15 @@
 #include <cstring>
 #include <string>
 
+#include "KoboCatalogMerge.h"
 #include "KoboCredentialStore.h"
+#include "KoboDownloadPlan.h"
 #include "KoboFeedParser.h"
+#include "KoboPreSleepSync.h"
+#include "KoboStatePayload.h"
 #include "KoboText.h"
+#include "KoboSyncDns.h"
+#include "KoboSyncFeedSink.h"
 #include "KoboSyncTime.h"
 #include "KoboSyncToken.h"
 
@@ -30,7 +38,7 @@ namespace {
 
 constexpr int HTTP_TIMEOUT_MS = 30000;
 constexpr uint16_t MAX_SYNC_PAGES = 20;
-constexpr size_t MAX_METADATA_BYTES = 8192;
+constexpr size_t MAX_METADATA_BYTES = 32768;
 constexpr size_t MAX_STATE_BYTES = 4096;
 
 // Same preflight floor as the KOReader client: a TLS handshake that cannot
@@ -136,32 +144,49 @@ bool headerIsContinue(const std::string& value) {
 KoboSyncClient::Error request(const char* method, const std::string& path, const std::string& body,
                               const std::string& syncToken, const freeink::SecureHttpClient::DataCallback& onData,
                               ResponseInfo& info, KoboSyncClient::CancelPredicate cancelPredicate = nullptr,
-                              void* cancelContext = nullptr) {
+                              void* cancelContext = nullptr, const uint32_t timeoutMs = HTTP_TIMEOUT_MS) {
   info = ResponseInfo{};
   KoboSyncClient::lastHttpCode = 0;
   if (!KOBO_STORE.hasCredentials()) return KoboSyncClient::NO_CREDENTIALS;
   if (insufficientHeap()) return KoboSyncClient::LOW_MEMORY;
 
+  const uint32_t requestStart = millis();
   const std::string url = apiUrl(path.c_str());
-  LOG_DBG("KOBO", "%s %s", method, url.c_str());
+  LOG_DBG("KOBO", "%s %s", method, redactUrlForLog(url).c_str());
   freeink::SecureHttpClient http;
   http.setInsecure();
-  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setTimeout(static_cast<int>(timeoutMs));
 #ifdef CROSSPOINT_VERSION
   http.setUserAgent("CrossPoint-ESP32-" CROSSPOINT_VERSION);
 #else
   http.setUserAgent("CrossPoint-ESP32");
 #endif
   if (!http.begin(url)) {
-    LOG_ERR("KOBO", "Bad URL: %s", url.c_str());
+    LOG_ERR("KOBO", "Bad URL: %s", redactUrlForLog(url).c_str());
     return KoboSyncClient::NETWORK_ERROR;
   }
   applyDeviceHeaders(http);
   if (!syncToken.empty()) http.addHeader("x-kobo-synctoken", syncToken);
   if (!body.empty()) http.addHeader("Content-Type", "application/json");
 
-  const auto abort = [cancelPredicate, cancelContext] {
-    return cancelPredicate != nullptr && cancelPredicate(cancelContext);
+  IPAddress resolved;
+  if (!kobo::resolveHost(http.host().c_str(), requestStart, timeoutMs, cancelPredicate, cancelContext, resolved)) {
+    if (cancelPredicate != nullptr && cancelPredicate(cancelContext)) return KoboSyncClient::CANCELLED;
+    return KoboSyncClient::NETWORK_ERROR;
+  }
+  http.setResolvedAddress(resolved);
+  const uint32_t remainingMs = kobo::remainingProbeBudgetMs(requestStart, millis(), timeoutMs);
+  if (remainingMs == 0) return KoboSyncClient::NETWORK_ERROR;
+  http.setTimeout(static_cast<int>(remainingMs));
+
+  bool deadlineAbort = false;
+  const auto abort = [cancelPredicate, cancelContext, requestStart, timeoutMs, &deadlineAbort] {
+    if (cancelPredicate != nullptr && cancelPredicate(cancelContext)) return true;
+    if (kobo::probeBudgetExpired(requestStart, millis(), timeoutMs)) {
+      deadlineAbort = true;
+      return true;
+    }
+    return false;
   };
   int status = 0;
   if (strcmp(method, "GET") == 0) {
@@ -175,7 +200,7 @@ KoboSyncClient::Error request(const char* method, const std::string& path, const
   captureCookies(http);
   KoboSyncClient::lastHttpCode = status;
 
-  if (http.aborted()) return KoboSyncClient::CANCELLED;
+  if (http.aborted()) return deadlineAbort ? KoboSyncClient::NETWORK_ERROR : KoboSyncClient::CANCELLED;
   if (status <= 0) return KoboSyncClient::NETWORK_ERROR;
   if (status == 401 || status == 403) return KoboSyncClient::AUTH_FAILED;
   if (status == 404) return KoboSyncClient::NOT_FOUND;
@@ -183,64 +208,12 @@ KoboSyncClient::Error request(const char* method, const std::string& path, const
   return KoboSyncClient::OK;
 }
 
-struct SyncContext {
-  KoboCatalog* catalog = nullptr;
-  KoboSyncClient::SyncStats* stats = nullptr;
-  // A token-less sync starts from an empty catalog, so every NewEntitlement
-  // can take the append fast path. When the token was discarded but rows
-  // remain, treat the feed as incremental to avoid duplicate records.
-  bool catalogWasEmpty = false;
-};
-
-void onEntry(void* ctx, const kobo::FeedEntry& entry) {
-  auto* context = static_cast<SyncContext*>(ctx);
-  if (context == nullptr || context->catalog == nullptr) return;
-
-  if (entry.kind == kobo::EntryKind::Tag) {
-    context->catalog->appendShelf(entry.contentId, entry.tagName);
-    if (context->stats) context->stats->tags++;
-    return;
-  }
-
-  KoboBookRecord record;
-  // A NewEntitlement is new to this catalog; appending avoids a map search and
-  // keeps the first sync from doing an O(N^2) sorted-map shift.
-  const bool isNewBook = entry.kind == kobo::EntryKind::Book && entry.isNew && context->catalogWasEmpty;
-  const bool exists = !isNewBook && context->catalog->findByContentId(entry.contentId, record);
-  if (!exists) {
-    record = KoboBookRecord{};
-    copyField(record.contentId, sizeof(record.contentId), entry.contentId, strlen(entry.contentId));
-  }
-
-  if (entry.kind == kobo::EntryKind::Book) {
-    if (entry.title[0] != '\0') copyField(record.title, sizeof(record.title), entry.title, strlen(entry.title));
-    if (entry.author[0] != '\0') copyField(record.author, sizeof(record.author), entry.author, strlen(entry.author));
-    if (entry.series[0] != '\0') copyField(record.series, sizeof(record.series), entry.series, strlen(entry.series));
-    if (entry.isNew) record.flags |= kobo_flags::NEW_SINCE_SYNC;
-    if (entry.isRemoved) {
-      record.flags |= kobo_flags::REMOVED;
-    } else {
-      record.flags &= static_cast<uint8_t>(~kobo_flags::REMOVED);
-    }
-  }
-
-  if (entry.readingStateLastModified != 0 || entry.progressBp != 0 || entry.readStatus != kobo::ReadStatus::Unread) {
-    record.progressBp = entry.progressBp;
-    record.readStatus = static_cast<uint8_t>(entry.readStatus);
-    if (entry.readingStateLastModified > record.lastModified) record.lastModified = entry.readingStateLastModified;
-  }
-
-  const bool stored = isNewBook ? context->catalog->append(record) : context->catalog->upsert(record);
-  if (!stored) {
-    LOG_ERR("KOBO", "Failed to store book %s", entry.contentId);
-  }
-  if (context->stats) {
-    if (entry.kind == kobo::EntryKind::Book) {
-      context->stats->books++;
-    } else {
-      context->stats->readingStates++;
-    }
-  }
+bool onEntry(void* ctx, const kobo::FeedEntry& entry) {
+  auto* sink = static_cast<kobo::FeedSink*>(ctx);
+  if (sink == nullptr) return false;
+  if (sink->onEntry(entry)) return true;
+  LOG_ERR("KOBO", "Failed to store feed entry %s", entry.contentId);
+  return false;
 }
 
 KoboSyncClient::Error collectBody(const std::string& path, std::string& body, const size_t cap,
@@ -268,7 +241,8 @@ KoboSyncClient::Error collectBody(const std::string& path, std::string& body, co
 }  // namespace
 
 KoboSyncClient::Error KoboSyncClient::syncCatalog(KoboCatalog& catalog, SyncStats& stats,
-                                                  const CancelPredicate cancelPredicate, void* cancelContext) {
+                                                  const CancelPredicate cancelPredicate, void* cancelContext,
+                                                  const uint32_t requestTimeoutMs, const uint32_t totalBudgetMs) {
   lastHttpCode = 0;
   stats = SyncStats{};
   if (!KOBO_STORE.hasCredentials()) return NO_CREDENTIALS;
@@ -285,7 +259,10 @@ KoboSyncClient::Error KoboSyncClient::syncCatalog(KoboCatalog& catalog, SyncStat
   // The feed's "NewEntitlement" flag is relative to the token; clear the old
   // markers before applying the new page set. A failed sync re-fetches the
   // same pages next time, so the markers return.
-  catalog.clearNewFlags();
+  if (!catalog.clearNewFlags()) {
+    LOG_ERR("KOBO", "Cannot clear catalog new flags");
+    return STORAGE_ERROR;
+  }
 
   std::string token = KOBO_STORE.getLastSyncToken();
   if (!token.empty() && !KoboSyncToken::fromHeader(token).valid()) {
@@ -293,23 +270,54 @@ KoboSyncClient::Error KoboSyncClient::syncCatalog(KoboCatalog& catalog, SyncStat
     token.clear();
   }
 
-  SyncContext context{&catalog, &stats, catalog.count() == 0};
-  auto parser = makeUniqueNoThrow<KoboFeedParser>(onEntry, &context);
+  // A token-less sync starts from an empty catalog, so every NewEntitlement
+  // can take the append fast path. When the token was discarded but rows
+  // remain, treat the feed as incremental to avoid duplicate records.
+  kobo::FeedSink sink;
+  sink.catalog = &catalog;
+  sink.stats = &stats;
+  sink.catalogWasEmpty = catalog.count() == 0;
+  auto parser = makeUniqueNoThrow<KoboFeedParser>(onEntry, &sink);
   if (!parser) {
     LOG_ERR("KOBO", "OOM: feed parser");
     return LOW_MEMORY;
   }
 
   Error result = OK;
+  const uint32_t syncStart = millis();
+  const uint32_t pageTimeout = requestTimeoutMs != 0 ? requestTimeoutMs : static_cast<uint32_t>(HTTP_TIMEOUT_MS);
   for (uint16_t page = 0; page < MAX_SYNC_PAGES; page++) {
+    if (cancelPredicate != nullptr && cancelPredicate(cancelContext)) {
+      result = CANCELLED;
+      break;
+    }
+    uint32_t timeoutMs = pageTimeout;
+    if (totalBudgetMs != 0) {
+      if (kobo::probeBudgetExpired(syncStart, millis(), totalBudgetMs)) {
+        result = NETWORK_ERROR;
+        break;
+      }
+      const uint32_t remaining = kobo::remainingProbeBudgetMs(syncStart, millis(), totalBudgetMs);
+      if (timeoutMs > remaining) timeoutMs = remaining;
+      if (timeoutMs == 0) {
+        result = NETWORK_ERROR;
+        break;
+      }
+    }
     parser->reset();
     ResponseInfo info;
-    const auto feedSink = [&parser, cancelPredicate, cancelContext](const uint8_t* data, const size_t len) {
+    const auto feedSink = [&parser, cancelPredicate, cancelContext, syncStart, totalBudgetMs](const uint8_t* data,
+                                                                                              const size_t len) {
       if (cancelPredicate != nullptr && cancelPredicate(cancelContext)) return false;
+      if (totalBudgetMs != 0 && kobo::probeBudgetExpired(syncStart, millis(), totalBudgetMs)) return false;
       parser->feed(reinterpret_cast<const char*>(data), len);
       return !parser->hasError();
     };
-    result = request("GET", "/v1/library/sync", "", token, feedSink, info, cancelPredicate, cancelContext);
+    result = request("GET", "/v1/library/sync", "", token, feedSink, info, cancelPredicate, cancelContext, timeoutMs);
+    if (sink.storageFailed) {
+      result = STORAGE_ERROR;
+      break;
+    }
     if (parser->hasError() || (result == OK && !parser->finished())) {
       result = JSON_ERROR;
       break;
@@ -321,13 +329,18 @@ KoboSyncClient::Error KoboSyncClient::syncCatalog(KoboCatalog& catalog, SyncStat
     if (!info.continueSync) break;
   }
 
-  catalog.finishSync();
+  if (result != STORAGE_ERROR) {
+    if (!catalog.finishSync() && result == OK) {
+      LOG_ERR("KOBO", "Cannot persist catalog");
+      result = STORAGE_ERROR;
+    }
+  }
   if (result == OK) {
     KOBO_STORE.setLastSync(token, trustedtime::trustedNow());
   }
   // Persist the cookie even after a failed page: it avoids a fresh login on
   // the retry, while the token stays at the last fully-applied page set.
-  KOBO_STORE.saveToFile();
+  if (result != STORAGE_ERROR) KOBO_STORE.saveToFile();
   if (result == OK) {
     // A position queued when the reader closed is flushed here, so "Sync Now"
     // and visiting the shelf upload the last book's progress without making
@@ -395,12 +408,13 @@ KoboSyncClient::Error KoboSyncClient::fetchMetadata(const std::string& contentId
   return out.downloadUrl[0] != '\0' ? OK : NOT_FOUND;
 }
 
-KoboSyncClient::Error KoboSyncClient::fetchReadingState(const std::string& contentId, kobo::ReadingState& out) {
+KoboSyncClient::Error KoboSyncClient::fetchReadingState(const std::string& contentId, kobo::ReadingState& out,
+                                                        const CancelPredicate cancelPredicate, void* cancelContext) {
   out = kobo::ReadingState{};
   if (!KOBO_STORE.hasCredentials()) return NO_CREDENTIALS;
   const std::string path = "/v1/library/" + contentId + "/state";
   std::string body;
-  const auto result = collectBody(path, body, MAX_STATE_BYTES);
+  const auto result = collectBody(path, body, MAX_STATE_BYTES, cancelPredicate, cancelContext);
   if (result == NOT_FOUND) return NOT_FOUND;
   if (result != OK) return result;
 
@@ -422,6 +436,11 @@ KoboSyncClient::Error KoboSyncClient::fetchReadingState(const std::string& conte
   const float percent = state["CurrentBookmark"]["ProgressPercent"] | 0.0f;
   const float clamped = percent < 0.0f ? 0.0f : (percent > 100.0f ? 100.0f : percent);
   out.progressBp = static_cast<uint16_t>(clamped * 100.0f + 0.5f);
+  const JsonVariantConst contentSource = state["CurrentBookmark"]["ContentSourceProgressPercent"];
+  if (!contentSource.isNull()) {
+    out.contentSourceProgressPercent = contentSource.as<float>();
+    out.hasContentSourceProgressPercent = true;
+  }
   const char* status = state["StatusInfo"]["Status"] | "";
   if (strcmp(status, "Finished") == 0) {
     out.readStatus = kobo::ReadStatus::Finished;
@@ -442,15 +461,30 @@ KoboSyncClient::Error KoboSyncClient::fetchReadingState(const std::string& conte
 
 KoboSyncClient::Error KoboSyncClient::putReadingState(const std::string& contentId, const float progressPercent,
                                                       const kobo::ReadStatus status, const std::string& location,
-                                                      const CancelPredicate cancelPredicate, void* cancelContext) {
+                                                      const CancelPredicate cancelPredicate, void* cancelContext,
+                                                      const kobo::ReadingState* existingState) {
   if (!KOBO_STORE.hasCredentials()) return NO_CREDENTIALS;
   const float clamped = progressPercent < 0.0f ? 0.0f : (progressPercent > 100.0f ? 100.0f : progressPercent);
+  kobo::ReadingState fetchedState;
+  const kobo::ReadingState* existing = existingState;
+  if (existing == nullptr) {
+    const auto fetchResult = fetchReadingState(contentId, fetchedState, cancelPredicate, cancelContext);
+    // A server may report NOT_FOUND when no reading state exists yet; the PUT
+    // below creates it. Only a NOT_FOUND from the PUT confirms a missing book.
+    if (fetchResult != OK && fetchResult != NOT_FOUND) return fetchResult;
+    existing = &fetchedState;
+  }
+  const float contentSourceProgressPercent = kobo::contentSourceProgressPercent(
+      existing->hasContentSourceProgressPercent, existing->contentSourceProgressPercent, clamped);
   JsonDocument doc;
   JsonObject state = doc["ReadingStates"][0].to<JsonObject>();
   state["EntitlementId"] = contentId;
   JsonObject bookmark = state["CurrentBookmark"].to<JsonObject>();
   bookmark["ProgressPercent"] = clamped;
-  bookmark["ContentSourceProgressPercent"] = clamped;
+  // calibre-web requires this key in HandleStateRequest and returns 400 when
+  // it is absent. Preserve an existing source-specific value; fall back to the
+  // whole-book percent only when the server had none.
+  bookmark["ContentSourceProgressPercent"] = contentSourceProgressPercent;
   // calibre-web indexes Location and Statistics unconditionally, so both keys
   // must exist. Empty objects are falsy there, which skips the optional
   // location/statistics updates instead of raising KeyError (HTTP 400).
@@ -486,17 +520,12 @@ KoboSyncClient::Error KoboSyncClient::flushPendingProgress(const CancelPredicate
                                       static_cast<float>(KOBO_STORE.getPendingProgressBp()) / 100.0f,
                                       static_cast<kobo::ReadStatus>(KOBO_STORE.getPendingStatus()), "", cancelPredicate,
                                       cancelContext);
-  if (result == OK) {
+  if (kobo::shouldClearPendingUpload(result == OK, result == NOT_FOUND)) {
+    if (result != OK) LOG_ERR("KOBO", "Dropping pending position after permanent error: %d", static_cast<int>(result));
     KOBO_STORE.clearPendingUpload();
     KOBO_STORE.saveToFile();
   }
   return result;
-}
-
-std::string KoboSyncClient::coverUrl(const std::string& contentId, const int width, const int height) {
-  char suffix[128];
-  snprintf(suffix, sizeof(suffix), "/%s/%d/%d/false/image.jpg", contentId.c_str(), width, height);
-  return apiUrl(suffix);
 }
 
 const char* KoboSyncClient::errorString(const Error error) {
@@ -519,6 +548,8 @@ const char* KoboSyncClient::errorString(const Error error) {
       return tr(STR_KOBO_ERR_MEMORY);
     case CANCELLED:
       return tr(STR_KOBO_ERR_CANCELLED);
+    case STORAGE_ERROR:
+      return tr(STR_SAVE_PROGRESS_FAILED);
     default:
       return tr(STR_KOBO_ERR_SERVER);
   }

@@ -44,8 +44,9 @@ again; the persisted sync token continues where the previous run stopped.
 After credentials are configured, Home switches to a fixed five-row layout:
 **Kobo Library**, **Kobo Sync**, **Browse Files**, **Library**, and **Settings**.
 **Kobo Library** opens the shelf directly; **Kobo Sync** runs the catalog sync
-and hands off to the shelf when new rows need downloading. The shelf's settings
-button or the **Kobo Settings** row opens the Kobo Sync settings screen.
+and hands off to the shelf when new rows arrived or catalog files are still
+missing with auto-download enabled. The shelf's settings button or the
+**Kobo Settings** row opens the Kobo Sync settings screen.
 
 This layout does not show the Plugins/OPDS row or **File Transfer**. While it
 is active, **File Transfer** (web upload, Calibre Wireless, hotspot, USB Drive
@@ -62,11 +63,11 @@ treating it as the same device across reboots.
 ## 3. Browse and download books
 
 Open **Kobo Library** on Home, or **Settings → Connectivity → Kobo Sync →
-Browse Kobo Shelf**. Opening the shelf never brings Wi-Fi up by itself. If
-Wi-Fi is already connected, the shelf refreshes the catalog before showing the
-list; if it is not, it goes straight to the catalog already on the SD card,
-with no Wi-Fi picker, network error screen, or network delay. If a refresh
-fails, the shelf still shows the SD catalog instead of an error screen.
+Browse Kobo Shelf**. Opening the shelf never brings Wi-Fi up by itself. It
+paints the catalog already on the SD card first, with no Wi-Fi picker or
+offline error screen. If Wi-Fi is already connected, it then runs a bounded
+best-effort refresh with a short per-request timeout and a button cancel; if a
+refresh fails or is cancelled, the SD catalog stays visible.
 Downloaded books open from the SD card. If **Sync on Open** is enabled, opening
 a mapped book only fetches its reading position when Wi-Fi is already connected;
 when disconnected, the book opens locally without a prompt. Unlike the shelf,
@@ -85,8 +86,8 @@ latest sync:
 - The **Kobo Settings** row at the top, or the header settings button on touch
   devices, opens the Kobo Sync settings screen.
 
-If two books sanitize to the same filename, the second one gets a short
-content-id suffix instead of overwriting the first. Downloads use the
+If two books sanitize to the same filename, the second one gets a unique
+content-id suffix instead of overwriting an existing file. Downloads use the
 calibre-web login cookie captured during the sync, so they work with the same
 permissions as the web UI.
 
@@ -98,8 +99,8 @@ shelf visit where Wi-Fi is already connected and the catalog refresh succeeds,
 CrossPoint downloads catalog books that do not have a file on the SD card yet:
 
 - **Sync Now** (or Home's **Kobo Sync**) opens the shelf to run the batch when
-  it delivered new or changed rows and Auto-download is on; the sync result
-  screen stays behind it.
+  it delivered new or changed rows, or when catalog rows are still missing, and
+  Auto-download is on; the sync result screen stays behind it.
 - One book is downloaded at a time; the progress screen shows
   `Downloading...`, `12/82 — Title`, and a Cancel button.
 - Files already on SD are skipped. A stale catalog mapping (the file was

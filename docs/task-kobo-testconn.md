@@ -1,3 +1,5 @@
+Historical task brief: Test Connection and device registration were later removed. See `docs/kobo-sync.md` and `docs/task-kobo-sync-result.md` for current behavior.
+
 SMALL FOCUSED FIX: Kobo Test Connection fails against calibre-web instances with "Kobo proxy" mode enabled.
 
 Evidence (live user instance):

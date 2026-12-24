@@ -15,6 +15,9 @@ namespace kobo {
 
 // The probe is a cheap reachability check, not part of the sync itself.
 inline constexpr uint32_t PRE_SLEEP_PROBE_BUDGET_MS = 10000;
+// Each blocking TCP connect stays below the 5 s task watchdog period; the
+// probe feeds the watchdog and checks cancellation between attempts.
+inline constexpr uint32_t PRE_SLEEP_PROBE_ATTEMPT_MS = 3000;
 
 inline bool shouldAttemptPreSleepSync(const bool fromTimeout, const bool configured, const bool wifiConnected) {
   return fromTimeout && configured && wifiConnected;
@@ -28,6 +31,11 @@ inline bool probeBudgetExpired(const uint32_t startMs, const uint32_t nowMs, con
 inline uint32_t remainingProbeBudgetMs(const uint32_t startMs, const uint32_t nowMs, const uint32_t budgetMs) {
   const uint32_t elapsed = static_cast<uint32_t>(nowMs - startMs);
   return elapsed >= budgetMs ? 0 : budgetMs - elapsed;
+}
+
+inline uint32_t nextProbeAttemptTimeoutMs(const uint32_t startMs, const uint32_t nowMs, const uint32_t budgetMs) {
+  const uint32_t remaining = remainingProbeBudgetMs(startMs, nowMs, budgetMs);
+  return remaining < PRE_SLEEP_PROBE_ATTEMPT_MS ? remaining : PRE_SLEEP_PROBE_ATTEMPT_MS;
 }
 
 struct EndpointAddress {

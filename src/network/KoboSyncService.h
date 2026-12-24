@@ -33,7 +33,7 @@ class KoboSyncService {
 
   // TCP connect to the configured endpoint with a hard total budget. Does not
   // bring Wi-Fi up; the caller must already be connected.
-  static bool probeEndpoint(uint32_t budgetMs);
+  static bool probeEndpoint(uint32_t budgetMs, CancelPredicate cancel = nullptr, void* cancelContext = nullptr);
 
   // Progress flush first (last reading position), then the catalog delta, then
   // the auto-download batch when headless is true and the setting is on.

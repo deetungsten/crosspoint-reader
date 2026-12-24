@@ -24,6 +24,13 @@ TEST(KoboPreSleepSync, RemainingBudgetNeverUnderflows) {
   EXPECT_EQ(kobo::remainingProbeBudgetMs(0xFFFFFFF0u, 0x00000005u, 10), 0u);
 }
 
+TEST(KoboPreSleepSync, ProbeAttemptTimeoutStaysBelowTaskWatchdog) {
+  EXPECT_LT(kobo::PRE_SLEEP_PROBE_ATTEMPT_MS, 5000u);
+  EXPECT_EQ(kobo::nextProbeAttemptTimeoutMs(100, 100, 10000), kobo::PRE_SLEEP_PROBE_ATTEMPT_MS);
+  EXPECT_EQ(kobo::nextProbeAttemptTimeoutMs(100, 7500, 10000), 2600u);
+  EXPECT_EQ(kobo::nextProbeAttemptTimeoutMs(100, 10100, 10000), 0u);
+}
+
 TEST(KoboPreSleepSync, ParsesHttpAndHttpsDefaults) {
   const auto https = kobo::parseEndpointAddress("https://books.example.com");
   ASSERT_TRUE(https.valid);

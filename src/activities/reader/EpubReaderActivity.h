@@ -178,6 +178,7 @@ class EpubReaderActivity final : public ReaderActivity {
   // Live section position, or the values cached before a child screen
   // released the section.
   ChapterPosition chapterPosition() const;
+  bool atBookEnd(const ChapterPosition& position) const;
   int bookPercentFor(const ChapterPosition& position) const;
   void openReaderMenu();
   // Toolbar reader menu (see Overlay above).
@@ -256,6 +257,10 @@ class EpubReaderActivity final : public ReaderActivity {
   std::string getBookAuthor() const override { return epub ? epub->getAuthor() : ""; }
   std::string getBookThumbBmpPath() const override { return epub ? epub->getThumbBmpPath() : ""; }
   int getProgressBasisPoints() const override;
+  // On the book's last page, with its chapter fully laid out (a partial layout's page total is an estimate).
+  bool onLastPageOfBook() const;
+  // The book percent at the end of the current page: as the status bar and toolbar show it.
+  int pageEndPercent() const;
   void renderBook() override;
   void onEndOfBookRendered() override;
 #if CROSSPOINT_KOBO_SYNC

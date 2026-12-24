@@ -30,6 +30,7 @@ class KoboSyncClient {
     NOT_FOUND,
     LOW_MEMORY,
     CANCELLED,
+    STORAGE_ERROR,
   };
 
   struct SyncStats {
@@ -48,19 +49,21 @@ class KoboSyncClient {
   // is persisted only after the whole paging sequence succeeds, so an
   // interrupted sync repeats the same page set next time.
   static Error syncCatalog(KoboCatalog& catalog, SyncStats& stats, CancelPredicate cancelPredicate = nullptr,
-                           void* cancelContext = nullptr);
+                           void* cancelContext = nullptr, uint32_t requestTimeoutMs = 0, uint32_t totalBudgetMs = 0);
 
   static Error fetchMetadata(const std::string& contentId, kobo::Metadata& out,
                              CancelPredicate cancelPredicate = nullptr, void* cancelContext = nullptr);
-  static Error fetchReadingState(const std::string& contentId, kobo::ReadingState& out);
+  static Error fetchReadingState(const std::string& contentId, kobo::ReadingState& out,
+                                 CancelPredicate cancelPredicate = nullptr, void* cancelContext = nullptr);
+  // When existingState is null the current server state is fetched first so an
+  // existing ContentSourceProgressPercent can be preserved; without one the
+  // whole-book progress is sent as the documented fallback.
   static Error putReadingState(const std::string& contentId, float progressPercent, kobo::ReadStatus status,
                                const std::string& location, CancelPredicate cancelPredicate = nullptr,
-                               void* cancelContext = nullptr);
+                               void* cancelContext = nullptr, const kobo::ReadingState* existingState = nullptr);
   // Uploads a position queued by the reader on close. Flushed after a
   // successful catalog sync so leaving a book never blocks on TLS.
   static Error flushPendingProgress(CancelPredicate cancelPredicate = nullptr, void* cancelContext = nullptr);
-
-  static std::string coverUrl(const std::string& contentId, int width, int height);
 
   static const char* errorString(Error error);
 
