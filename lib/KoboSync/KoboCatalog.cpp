@@ -43,15 +43,26 @@ struct FileHeader {
 static_assert(sizeof(FileHeader) == HEADER_SIZE, "catalog header layout");
 
 bool validContentId(const char* id) {
-  if (id == nullptr || strlen(id) != kobo::CONTENT_ID_MAX - 1) return false;
-  for (size_t i = 0; i < kobo::CONTENT_ID_MAX - 1; i++) {
-    const char c = id[i];
-    const bool dash = (i == 8 || i == 13 || i == 18 || i == 23);
-    if (dash) {
-      if (c != '-') return false;
-    } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
-      return false;
+  if (id == nullptr) return false;
+  const size_t len = strlen(id);
+  if (len == 0 || len >= kobo::CONTENT_ID_MAX) return false;
+
+  // Kobo uses UUIDs; Grimmory uses numeric database IDs. Accept both forms.
+  if (len == kobo::CONTENT_ID_MAX - 1) {
+    bool uuid = true;
+    for (size_t i = 0; i < len; ++i) {
+      const char c = id[i];
+      const bool dash = (i == 8 || i == 13 || i == 18 || i == 23);
+      const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+      if ((dash && c != '-') || (!dash && !hex)) {
+        uuid = false;
+        break;
+      }
     }
+    if (uuid) return true;
+  }
+  for (size_t i = 0; i < len; ++i) {
+    if (id[i] < '0' || id[i] > '9') return false;
   }
   return true;
 }
@@ -566,7 +577,7 @@ bool KoboCatalog::contentIdForPath(const std::string& path, std::string& out) {
   std::string content;
   if (!Storage.readFileToString("KOBO", name, 512, content)) return false;
   const size_t firstLine = content.find('\n');
-  if (firstLine == std::string::npos || firstLine != kobo::CONTENT_ID_MAX - 1) return false;
+  if (firstLine == std::string::npos || firstLine >= kobo::CONTENT_ID_MAX) return false;
   const std::string id = content.substr(0, firstLine);
   if (!validContentId(id.c_str())) return false;
   const size_t secondLine = content.find('\n', firstLine + 1);

@@ -77,6 +77,19 @@ TEST_F(KoboCatalogTest, AppendIsIdempotentForDuplicateContentId) {
   EXPECT_EQ(stored.progressBp, 200);
 }
 
+TEST_F(KoboCatalogTest, GrimmoryNumericContentIdCanBeStored) {
+  KoboCatalog catalog;
+  ASSERT_TRUE(catalog.open());
+
+  const char* id = "45";
+  ASSERT_TRUE(catalog.append(makeBook(id, "Grimmory")));
+  EXPECT_EQ(catalog.count(), 1);
+
+  KoboBookRecord stored;
+  ASSERT_TRUE(catalog.findByContentId(id, stored));
+  EXPECT_STREQ(stored.title, "Grimmory");
+}
+
 TEST_F(KoboCatalogTest, ChangedReadingStateBeforeNewEntitlementReconciles) {
   KoboCatalog catalog;
   ASSERT_TRUE(catalog.open());
@@ -156,6 +169,15 @@ TEST_F(KoboCatalogTest, TagForLaterBookIsDeferredUntilEntitlementArrives) {
   EXPECT_STREQ(stored.title, "Later");
   EXPECT_STREQ(stored.shelf, "Favourites");
   EXPECT_EQ(stored.flags & kobo_flags::SHELF_PENDING, 0);
+}
+
+TEST_F(KoboCatalogTest, GrimmoryNumericContentIdRoundTripsPathLink) {
+  const char* id = "45";
+  ASSERT_TRUE(KoboCatalog::setPathLink("/Books/Grimmory.epub", id));
+
+  std::string resolved;
+  ASSERT_TRUE(KoboCatalog::contentIdForPath("/Books/Grimmory.epub", resolved));
+  EXPECT_EQ(resolved, id);
 }
 
 TEST_F(KoboCatalogTest, MovePathLinkMovesLinkAndRemovesOld) {
